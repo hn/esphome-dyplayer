@@ -3,9 +3,10 @@
 Adds basic support for DY-Player audio modules.
 Likely to work (untested) with DY-SV17F, DY-SV8F, DY-HV20T, DY-HV8F, DY-SV5W hardware.
 
-:raised_hand: This is just a quick hack based on the source code of the [DF-Player component](https://esphome.io/components/dfplayer.html).
-Basic functions (play, stop, volume, ...) work, all other things have been left untouched.
-You are very welcome to finalize this.
+> [!NOTE]
+> This is just a quick hack based on the source code of the [DF-Player component](https://esphome.io/components/dfplayer.html).
+> Basic functions (play, stop, volume, ...) work, all other things have been left untouched.
+> You are very welcome to finalize this.
 
 ## Usage
 
