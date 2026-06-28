@@ -103,6 +103,7 @@ async def to_code(config):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_next_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -118,6 +119,7 @@ async def dyplayer_next_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_previous_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -135,6 +137,7 @@ async def dyplayer_previous_to_code(config, action_id, template_arg, args):
         },
         key=CONF_FILE,
     ),
+    synchronous=True,
 )
 async def dyplayer_interlude_file_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -154,6 +157,7 @@ async def dyplayer_interlude_file_to_code(config, action_id, template_arg, args)
         },
         key=CONF_FILE,
     ),
+    synchronous=True,
 )
 async def dyplayer_play_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -173,6 +177,7 @@ async def dyplayer_play_to_code(config, action_id, template_arg, args):
         },
         key=CONF_FILE,
     ),
+    synchronous=True,
 )
 async def dyplayer_select_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -192,6 +197,7 @@ async def dyplayer_select_to_code(config, action_id, template_arg, args):
             cv.Optional(CONF_FILE): cv.templatable(cv.int_),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_play_folder_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -214,6 +220,7 @@ async def dyplayer_play_folder_to_code(config, action_id, template_arg, args):
         },
         key=CONF_DEVICE,
     ),
+    synchronous=True,
 )
 async def dyplayer_set_device_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -233,6 +240,7 @@ async def dyplayer_set_device_to_code(config, action_id, template_arg, args):
         },
         key=CONF_VOLUME,
     ),
+    synchronous=True,
 )
 async def dyplayer_set_volume_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -250,6 +258,7 @@ async def dyplayer_set_volume_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_volume_up_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -265,6 +274,7 @@ async def dyplayer_volume_up_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_volume_down_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -282,6 +292,7 @@ async def dyplayer_volume_down_to_code(config, action_id, template_arg, args):
         },
         key=CONF_EQ_PRESET,
     ),
+    synchronous=True,
 )
 async def dyplayer_set_eq_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -301,6 +312,7 @@ async def dyplayer_set_eq_to_code(config, action_id, template_arg, args):
         },
         key=CONF_MODE,
     ),
+    synchronous=True,
 )
 async def dyplayer_set_mode_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -318,6 +330,7 @@ async def dyplayer_set_mode_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_previous_folder_last_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -333,6 +346,7 @@ async def dyplayer_previous_folder_last_to_code(config, action_id, template_arg,
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_previous_folder_first_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -348,6 +362,7 @@ async def dyplayer_previous_folder_first_to_code(config, action_id, template_arg
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_start_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -363,6 +378,7 @@ async def dyplayer_start_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_pause_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -378,6 +394,7 @@ async def dyplayer_pause_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_stop_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
@@ -393,6 +410,7 @@ async def dyplayer_stop_to_code(config, action_id, template_arg, args):
             cv.GenerateID(): cv.use_id(DYPlayer),
         }
     ),
+    synchronous=True,
 )
 async def dyplayer_stop_interlude_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
