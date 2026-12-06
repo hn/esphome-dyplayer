@@ -1,218 +1,234 @@
-import esphome.codegen as cg
-import esphome.config_validation as cv
+import re
+
 from esphome import automation
-from esphome.const import CONF_ID, CONF_TRIGGER_ID, CONF_FILE, CONF_DEVICE, CONF_VOLUME, CONF_MODE
+import esphome.codegen as cg
 from esphome.components import uart
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_COUNT,
+    CONF_DEVICE,
+    CONF_FILE,
+    CONF_MODE,
+    CONF_PATH,
+    CONF_UPDATE_INTERVAL,
+    CONF_VOLUME,
+    SCHEDULER_DONT_RUN,
+)
+from esphome.types import ConfigType
 
-DEPENDENCIES = ["uart"]
 CODEOWNERS = ["@hn"]
-
-dyplayer_ns = cg.esphome_ns.namespace("dyplayer")
-DYPlayer = dyplayer_ns.class_("DYPlayer", cg.Component)
-DYPlayerFinishedPlaybackTrigger = dyplayer_ns.class_(
-    "DYPlayerFinishedPlaybackTrigger", automation.Trigger.template()
-)
-DYPlayerIsPlayingCondition = dyplayer_ns.class_(
-    "DYPlayerIsPlayingCondition", automation.Condition
-)
-
+DEPENDENCIES = ["uart"]
+DOMAIN = "dyplayer"
 MULTI_CONF = True
-CONF_FOLDER = "folder"
+
 CONF_EQ_PRESET = "eq_preset"
 CONF_ON_FINISHED_PLAYBACK = "on_finished_playback"
 
-EqPreset = dyplayer_ns.enum("EqPreset")
-EQ_PRESET = {
-    "NORMAL": EqPreset.NORMAL,
-    "POP": EqPreset.POP,
-    "ROCK": EqPreset.ROCK,
-    "JAZZ": EqPreset.JAZZ,
-    "CLASSIC": EqPreset.CLASSIC,
-}
-PlayMode = dyplayer_ns.enum("PlayMode")
-PLAY_MODE = {
-    "REPEAT": PlayMode.REPEAT,
-    "REPEATONE": PlayMode.REPEATONE,
-    "ONEOFF": PlayMode.ONEOFF,
-    "RANDOM": PlayMode.RANDOM,
-    "REPEATDIR": PlayMode.REPEATDIR,
-    "RANDOMDIR": PlayMode.RANDOMDIR,
-    "SEQUENCEDIR": PlayMode.SEQUENCEDIR,
-    "SEQUENCE": PlayMode.SEQUENCE,
-}
-Device = dyplayer_ns.enum("Device")
-DEVICE = {
-    "USB": Device.USB,
-    "SD_CARD": Device.SD_CARD,
-    "FLASH": Device.FLASH,
-}
+# Longest path in the module's own notation; matches DYPlayer::MAX_PATH_LENGTH.
+MAX_PATH_LENGTH = 48
 
-NextAction = dyplayer_ns.class_("NextAction", automation.Action)
-PreviousAction = dyplayer_ns.class_("PreviousAction", automation.Action)
-InterludeFileAction = dyplayer_ns.class_("InterludeFileAction", automation.Action)
-PlayFileAction = dyplayer_ns.class_("PlayFileAction", automation.Action)
-SelectFileAction = dyplayer_ns.class_("SelectFileAction", automation.Action)
-PlayFolderAction = dyplayer_ns.class_("PlayFolderAction", automation.Action)
-SetVolumeAction = dyplayer_ns.class_("SetVolumeAction", automation.Action)
-VolumeUpAction = dyplayer_ns.class_("VolumeUpAction", automation.Action)
-VolumeDownAction = dyplayer_ns.class_("VolumeDownAction", automation.Action)
-SetModeAction = dyplayer_ns.class_("SetModeAction", automation.Action)
-SetEqAction = dyplayer_ns.class_("SetEqAction", automation.Action)
-PreviousFolderLastAction = dyplayer_ns.class_("PreviousFolderLastAction", automation.Action)
-PreviousFolderFirstAction = dyplayer_ns.class_("PreviousFolderFirstAction", automation.Action)
-StartAction = dyplayer_ns.class_("StartAction", automation.Action)
-PauseAction = dyplayer_ns.class_("PauseAction", automation.Action)
-StopAction = dyplayer_ns.class_("StopAction", automation.Action)
-StopInterludeAction = dyplayer_ns.class_("StopInterludeAction", automation.Action)
-SetDeviceAction = dyplayer_ns.class_("SetDeviceAction", automation.Action)
+dyplayer_ns = cg.esphome_ns.namespace("dyplayer")
+DYPlayer = dyplayer_ns.class_("DYPlayer", cg.PollingComponent, uart.UARTDevice)
+
+Device = dyplayer_ns.enum("Device")
+DEVICE = Device.options("USB", "SD_CARD", "FLASH", prefix="DEVICE_")
+EqPreset = dyplayer_ns.enum("EqPreset")
+EQ_PRESET = EqPreset.options(
+    "NORMAL", "POP", "ROCK", "JAZZ", "CLASSIC", prefix="EQ_PRESET_"
+)
+PlayMode = dyplayer_ns.enum("PlayMode")
+PLAY_MODE = PlayMode.options(
+    "REPEAT",
+    "REPEAT_ONE",
+    "ONE_OFF",
+    "RANDOM",
+    "REPEAT_FOLDER",
+    "RANDOM_FOLDER",
+    "SEQUENCE_FOLDER",
+    "SEQUENCE",
+    prefix="PLAY_MODE_",
+)
+
+_NAME_RE = re.compile(r"[A-Z0-9_-]{1,8}")
+_EXTENSIONS = ("MP3", "WAV")
+
+
+def _split_path(value: str) -> tuple[list[str], str, str]:
+    """Split a validated path into its folders, file name and extension."""
+    *folders, file = value[1:].split("/")
+    name, _, extension = file.rpartition(".")
+    return folders, name, extension
+
+
+def _module_path(value: str) -> str:
+    """Convert /FOLDER/NAME.MP3 to the module's notation /FOLDER*/NAME*MP3."""
+    folders, name, extension = _split_path(value)
+    name = "" if name == "*" else name
+    return "/" + "".join(f"{folder}*/" for folder in folders) + f"{name}*{extension}"
+
+
+def validate_path(value: str) -> str:
+    # Upper-casing can change other characters ("ß" becomes "SS"), so only ASCII gets that far
+    if not value.isascii():
+        raise cv.Invalid("Path must consist of ASCII characters")
+    value = value.upper()
+    if not value.startswith("/"):
+        raise cv.Invalid("Path must be absolute, e.g. /MUSIC/00001.MP3")
+    folders, name, extension = _split_path(value)
+    if extension not in _EXTENSIONS:
+        raise cv.Invalid(f"File extension must be one of {', '.join(_EXTENSIONS)}")
+    if name != "*" and not _NAME_RE.fullmatch(name):
+        raise cv.Invalid(
+            "File name must be '*' or 1 to 8 characters out of A-Z, 0-9, '_' and '-'"
+        )
+    for folder in folders:
+        if not _NAME_RE.fullmatch(folder):
+            raise cv.Invalid(
+                f"Folder name '{folder}' must be 1 to 8 characters out of A-Z, 0-9, "
+                "'_' and '-'"
+            )
+    if len(_module_path(value)) > MAX_PATH_LENGTH:
+        raise cv.Invalid("Path is too long")
+    return value
+
+
+def _path_literal(config: ConfigType, value: str) -> str:
+    return str(cg.safe_exp(_module_path(value)))
+
+
+def _is_polling(config: ConfigType) -> bool:
+    return config[CONF_UPDATE_INTERVAL].total_milliseconds != SCHEDULER_DONT_RUN
+
+
+def _validate_finished_playback(config: ConfigType) -> ConfigType:
+    if CONF_ON_FINISHED_PLAYBACK in config and not _is_polling(config):
+        raise cv.Invalid(
+            f"{CONF_ON_FINISHED_PLAYBACK} needs the play state, so "
+            f"{CONF_UPDATE_INTERVAL} must not be 'never'"
+        )
+    return config
+
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(DYPlayer),
-            cv.Optional(CONF_ON_FINISHED_PLAYBACK): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        DYPlayerFinishedPlaybackTrigger
-                    ),
-                }
-            ),
+            cv.Optional(CONF_ON_FINISHED_PLAYBACK): automation.validate_automation({}),
         }
-    ).extend(uart.UART_DEVICE_SCHEMA)
-)
-FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
-    "dyplayer", baud_rate=9600, require_tx=True
+    )
+    .extend(cv.polling_component_schema("1s"))
+    .extend(uart.UART_DEVICE_SCHEMA),
+    _validate_finished_playback,
 )
 
 
-async def to_code(config):
-    var = cg.new_Pvariable(config[CONF_ID])
-    await cg.register_component(var, config)
-    await uart.register_uart_device(var, config)
+def _final_validate(config: ConfigType) -> ConfigType:
+    # The play state is read back over RX; without polling TX is enough
+    uart.final_validate_device_schema(
+        DOMAIN,
+        baud_rate=9600,
+        require_tx=True,
+        require_rx=_is_polling(config),
+        data_bits=8,
+        parity="NONE",
+        stop_bits=1,
+    )(config)
+    return config
 
-    for conf in config.get(CONF_ON_FINISHED_PLAYBACK, []):
-        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
-        await automation.build_automation(trigger, [], conf)
 
+FINAL_VALIDATE_SCHEMA = _final_validate
 
-@automation.register_action(
-    "dyplayer.play_next",
-    NextAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
+_AUTOMATION_LISTS = (
+    automation.AutomationList(
+        CONF_ON_FINISHED_PLAYBACK, "DYPLAYER_ON_FINISHED_PLAYBACK_COUNT", []
     ),
-    synchronous=True,
 )
-async def dyplayer_next_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
 
 
-@automation.register_action(
-    "dyplayer.play_previous",
-    PreviousAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
+async def to_code(config: ConfigType) -> None:
+    var = await uart.new_uart_component(config)
+
+    await automation.build_automation_lists(var, config, _AUTOMATION_LISTS)
+
+
+DYPLAYER_ACTION_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(DYPlayer),
+    }
 )
-async def dyplayer_previous_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
 
+for _name, _call in (
+    ("dyplayer.play_next", "next()"),
+    ("dyplayer.play_previous", "previous()"),
+    ("dyplayer.start", "start()"),
+    ("dyplayer.pause", "pause()"),
+    ("dyplayer.stop", "stop()"),
+    ("dyplayer.stop_interlude", "stop_interlude()"),
+    ("dyplayer.previous_folder_first", "previous_folder_first()"),
+    ("dyplayer.previous_folder_last", "previous_folder_last()"),
+    ("dyplayer.volume_up", "volume_up()"),
+    ("dyplayer.volume_down", "volume_down()"),
+):
+    automation.register_apply_action(
+        _name, DYPLAYER_ACTION_SCHEMA, automation.ApplyCall(_call)
+    )
 
-@automation.register_action(
+_FILE_SCHEMA = cv.templatable(cv.int_range(min=1, max=65535))
+
+for _name, _method in (
+    ("dyplayer.play", "play_file"),
+    ("dyplayer.select", "select_file"),
+):
+    automation.register_apply_action(
+        _name,
+        cv.maybe_simple_value(
+            {
+                cv.GenerateID(): cv.use_id(DYPlayer),
+                cv.Required(CONF_FILE): _FILE_SCHEMA,
+            },
+            key=CONF_FILE,
+        ),
+        automation.ApplyField(CONF_FILE, _method, cg.uint16),
+    )
+
+automation.register_apply_action(
     "dyplayer.interlude_file",
-    InterludeFileAction,
-    cv.maybe_simple_value(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-            cv.Required(CONF_FILE): cv.templatable(cv.int_),
-        },
-        key=CONF_FILE,
-    ),
-    synchronous=True,
-)
-async def dyplayer_interlude_file_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_FILE], args, float)
-    cg.add(var.set_file(template_))
-    return var
-
-
-@automation.register_action(
-    "dyplayer.play",
-    PlayFileAction,
-    cv.maybe_simple_value(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-            cv.Required(CONF_FILE): cv.templatable(cv.int_),
-        },
-        key=CONF_FILE,
-    ),
-    synchronous=True,
-)
-async def dyplayer_play_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_FILE], args, float)
-    cg.add(var.set_file(template_))
-    return var
-
-
-@automation.register_action(
-    "dyplayer.select",
-    SelectFileAction,
-    cv.maybe_simple_value(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-            cv.Required(CONF_FILE): cv.templatable(cv.int_),
-        },
-        key=CONF_FILE,
-    ),
-    synchronous=True,
-)
-async def dyplayer_select_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_FILE], args, float)
-    cg.add(var.set_file(template_))
-    return var
-
-
-@automation.register_action(
-    "dyplayer.play_folder",
-    PlayFolderAction,
     cv.Schema(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
-            cv.Required(CONF_FOLDER): cv.templatable(cv.int_),
-            cv.Optional(CONF_FILE): cv.templatable(cv.int_),
+            cv.Required(CONF_DEVICE): cv.enum(DEVICE, upper=True),
+            cv.Required(CONF_FILE): _FILE_SCHEMA,
         }
     ),
-    synchronous=True,
+    automation.ApplyCall(
+        "interlude_file({}, {})", ((CONF_DEVICE, Device), (CONF_FILE, cg.uint16))
+    ),
 )
-async def dyplayer_play_folder_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_FOLDER], args, float)
-    cg.add(var.set_folder(template_))
-    if CONF_FILE in config:
-        template_ = await cg.templatable(config[CONF_FILE], args, float)
-        cg.add(var.set_file(template_))
-    return var
 
+for _name, _method in (
+    ("dyplayer.play_path", "play_path"),
+    ("dyplayer.interlude_path", "interlude_path"),
+):
+    automation.register_apply_action(
+        _name,
+        cv.Schema(
+            {
+                cv.GenerateID(): cv.use_id(DYPlayer),
+                cv.Required(CONF_DEVICE): cv.enum(DEVICE, upper=True),
+                cv.Required(CONF_PATH): cv.All(cv.string_strict, validate_path),
+            }
+        ),
+        automation.ApplyCall(
+            f"{_method}({{}}, {{}})",
+            (
+                (CONF_DEVICE, Device),
+                (CONF_PATH, cg.const_char_ptr, _path_literal),
+            ),
+        ),
+    )
 
-@automation.register_action(
+automation.register_apply_action(
     "dyplayer.set_device",
-    SetDeviceAction,
     cv.maybe_simple_value(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
@@ -220,71 +236,24 @@ async def dyplayer_play_folder_to_code(config, action_id, template_arg, args):
         },
         key=CONF_DEVICE,
     ),
-    synchronous=True,
+    automation.ApplyField(CONF_DEVICE, "set_device", Device),
 )
-async def dyplayer_set_device_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_DEVICE], args, Device)
-    cg.add(var.set_device(template_))
-    return var
 
-
-@automation.register_action(
+automation.register_apply_action(
     "dyplayer.set_volume",
-    SetVolumeAction,
     cv.maybe_simple_value(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
-            cv.Required(CONF_VOLUME): cv.templatable(cv.int_),
+            cv.Required(CONF_VOLUME): cv.templatable(cv.int_range(min=0, max=30)),
         },
         key=CONF_VOLUME,
     ),
-    synchronous=True,
+    # Signed, so that a lambda stepping below zero is limited to 0 and does not wrap to the maximum
+    automation.ApplyField(CONF_VOLUME, "set_volume", cg.int32),
 )
-async def dyplayer_set_volume_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_VOLUME], args, float)
-    cg.add(var.set_volume(template_))
-    return var
 
-
-@automation.register_action(
-    "dyplayer.volume_up",
-    VolumeUpAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_volume_up_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
-    "dyplayer.volume_down",
-    VolumeDownAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_volume_down_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
+automation.register_apply_action(
     "dyplayer.set_eq",
-    SetEqAction,
     cv.maybe_simple_value(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
@@ -292,19 +261,11 @@ async def dyplayer_volume_down_to_code(config, action_id, template_arg, args):
         },
         key=CONF_EQ_PRESET,
     ),
-    synchronous=True,
+    automation.ApplyField(CONF_EQ_PRESET, "set_eq", EqPreset),
 )
-async def dyplayer_set_eq_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_EQ_PRESET], args, EqPreset)
-    cg.add(var.set_eq(template_))
-    return var
 
-
-@automation.register_action(
+automation.register_apply_action(
     "dyplayer.set_mode",
-    SetModeAction,
     cv.maybe_simple_value(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
@@ -312,122 +273,23 @@ async def dyplayer_set_eq_to_code(config, action_id, template_arg, args):
         },
         key=CONF_MODE,
     ),
-    synchronous=True,
+    automation.ApplyField(CONF_MODE, "set_mode", PlayMode),
 )
-async def dyplayer_set_mode_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    template_ = await cg.templatable(config[CONF_MODE], args, PlayMode)
-    cg.add(var.set_mode(template_))
-    return var
 
-
-@automation.register_action(
-    "dyplayer.previous_folder_last",
-    PreviousFolderLastAction,
-    cv.Schema(
+automation.register_apply_action(
+    "dyplayer.set_repeat_count",
+    cv.maybe_simple_value(
         {
             cv.GenerateID(): cv.use_id(DYPlayer),
-        }
+            cv.Required(CONF_COUNT): cv.templatable(cv.int_range(min=1, max=65535)),
+        },
+        key=CONF_COUNT,
     ),
-    synchronous=True,
+    automation.ApplyField(CONF_COUNT, "set_repeat_count", cg.uint16),
 )
-async def dyplayer_previous_folder_last_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
 
-
-@automation.register_action(
-    "dyplayer.previous_folder_first",
-    PreviousFolderFirstAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_previous_folder_first_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
-    "dyplayer.start",
-    StartAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_start_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
-    "dyplayer.pause",
-    PauseAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_pause_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
-    "dyplayer.stop",
-    StopAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_stop_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_action(
-    "dyplayer.stop_interlude",
-    StopInterludeAction,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
-    synchronous=True,
-)
-async def dyplayer_stop_interlude_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
-
-
-@automation.register_condition(
+automation.register_apply_condition(
     "dyplayer.is_playing",
-    DYPlayerIsPlayingCondition,
-    cv.Schema(
-        {
-            cv.GenerateID(): cv.use_id(DYPlayer),
-        }
-    ),
+    DYPLAYER_ACTION_SCHEMA,
+    "is_playing()",
 )
-async def dyplayer_is_playing_to_code(config, condition_id, template_arg, args):
-    var = cg.new_Pvariable(condition_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var

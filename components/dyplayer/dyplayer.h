@@ -1,212 +1,118 @@
 #pragma once
 
-#include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/core/automation.h"
+#include "esphome/core/component.h"
+#include "esphome/core/frame_reader.h"
+#include "esphome/core/helpers.h"
 
-const size_t DYPLAYER_READ_BUFFER_LENGTH = 25;  // two messages + some extra
+namespace esphome::dyplayer {
 
-namespace esphome {
-namespace dyplayer {
-
-enum EqPreset {
-  NORMAL = 0,
-  POP = 1,
-  ROCK = 2,
-  JAZZ = 3,
-  CLASSIC = 4,
+enum Device : uint8_t {
+  DEVICE_USB = 0,
+  DEVICE_SD_CARD = 1,
+  DEVICE_FLASH = 2,
 };
 
-enum PlayMode {
-  REPEAT = 0,
-  REPEATONE = 1,
-  ONEOFF = 2,
-  RANDOM = 3,
-  REPEATDIR = 4,
-  RANDOMDIR = 5,
-  SEQUENCEDIR = 6,
-  SEQUENCE = 7,
+enum EqPreset : uint8_t {
+  EQ_PRESET_NORMAL = 0,
+  EQ_PRESET_POP = 1,
+  EQ_PRESET_ROCK = 2,
+  EQ_PRESET_JAZZ = 3,
+  EQ_PRESET_CLASSIC = 4,
 };
 
-enum Device {
-  USB = 0,
-  SD_CARD = 1,
-  FLASH = 2,
+enum PlayMode : uint8_t {
+  PLAY_MODE_REPEAT = 0,
+  PLAY_MODE_REPEAT_ONE = 1,
+  PLAY_MODE_ONE_OFF = 2,
+  PLAY_MODE_RANDOM = 3,
+  PLAY_MODE_REPEAT_FOLDER = 4,
+  PLAY_MODE_RANDOM_FOLDER = 5,
+  PLAY_MODE_SEQUENCE_FOLDER = 6,
+  PLAY_MODE_SEQUENCE = 7,
 };
 
-// See the datasheet here:
-// https://grobotronics.com/images/companies/1/datasheets/DY-SV5W%20Voice%20Playback%20ModuleDatasheet.pdf
-// and https://github.com/SnijderC/dyplayer
-class DYPlayer : public uart::UARTDevice, public Component {
+enum PlayState : uint8_t {
+  PLAY_STATE_STOPPED = 0,
+  PLAY_STATE_PLAYING = 1,
+  PLAY_STATE_PAUSED = 2,
+};
+
+/// Driver for the UART mode of DY-SV5W, DY-SV8F, DY-SV17F, DY-HV8F and DY-HV20T audio modules.
+///
+/// The module never sends on its own and does not acknowledge commands, so the play state is polled. A command
+/// that starts, pauses or stops playback sets the state at once; the module answers a query only after it has
+/// carried out the commands before it, so the next answer confirms or corrects that state. Only one query is
+/// outstanding at a time.
+class DYPlayer final : public PollingComponent, public uart::UARTDevice {
  public:
-  void loop() override;
+  /// Longest path accepted by play_path() and interlude_path().
+  static constexpr size_t MAX_PATH_LENGTH = 48;
 
-  void next();
-  void previous();
-  void interlude_file(uint16_t file);
-  void play_file(uint16_t file);
-  void select_file(uint16_t file);
-  void play_folder(uint16_t folder, uint16_t file);
-  void volume_up();
-  void volume_down();
-  void set_device(Device device);
-  void set_volume(uint8_t volume);
-  void set_eq(EqPreset preset);
-  void set_mode(PlayMode mode);
-  void previous_folder_last();
-  void previous_folder_first();
+  void setup() override;
+  void loop() override;
+  void update() override;
+  void dump_config() override;
+
   void start();
   void pause();
   void stop();
+  void next();
+  void previous();
+  void play_file(uint16_t file);
+  void select_file(uint16_t file);
+  /// Paths use the module's notation: upper case, "*" after each folder and instead of the ".", e.g.
+  /// "/MUSIC*/00001*MP3".
+  void play_path(Device device, const char *path);
+  void interlude_file(Device device, uint16_t file);
+  void interlude_path(Device device, const char *path);
   void stop_interlude();
+  void previous_folder_first();
+  void previous_folder_last();
+  void set_device(Device device);
+  /// Values outside 0 to 30 are limited to that range.
+  void set_volume(int32_t volume);
+  void volume_up();
+  void volume_down();
+  void set_eq(EqPreset preset);
+  void set_mode(PlayMode mode);
+  void set_repeat_count(uint16_t count);
 
-  bool is_playing() { return is_playing_; }
-  void dump_config() override;
+  bool is_playing() const { return this->state_ == PLAY_STATE_PLAYING; }
 
-  void add_on_finished_playback_callback(std::function<void()> callback) {
-    this->on_finished_playback_callback_.add(std::move(callback));
+#ifdef DYPLAYER_ON_FINISHED_PLAYBACK_COUNT
+  void add_on_finished_playback_automation(Automation<> *automation) {
+    this->finished_playback_automations_.add(automation);
   }
+#endif
 
  protected:
-  void send_cmd_(uint8_t cmd, uint8_t *data = {}, uint8_t len = 0);
-  void send_cmd_(uint8_t cmd, uint8_t arg1) {
-    uint8_t buffer[1]{arg1};
-    this->send_cmd_(cmd, buffer, 1);
-  }
-  void send_cmd_(uint8_t cmd, uint16_t arg1) {
-    uint8_t buffer[2]{(uint8_t) (arg1 >> 8), (uint8_t) arg1};
-    this->send_cmd_(cmd, buffer, 2);
-  }
-  void send_cmd_(uint8_t cmd, uint8_t arg1, uint8_t arg2) {
-    uint8_t buffer[2]{arg1, arg2};
-    this->send_cmd_(cmd, buffer, 2);
-  }
-  uint8_t sent_cmd_{0};
+  static constexpr uint8_t FRAME_START = 0xAA;
+  // Start byte, command, data length, up to two data bytes, checksum
+  static constexpr size_t MAX_RESPONSE_LENGTH = 6;
+  using Frame = FrameFormat<FrameHeader<FRAME_START>, PayloadLengthU8<LengthField{.offset = 2, .trailer = 1}>>;
 
-  char read_buffer_[DYPLAYER_READ_BUFFER_LENGTH];
-  size_t read_pos_{0};
-  size_t in_len_{0};
+  void send_command_(uint8_t command, const uint8_t *data = nullptr, size_t len = 0);
+  void send_uint16_(uint8_t command, uint16_t value);
+  void send_path_(uint8_t command, Device device, const char *path);
+  bool handle_frame_(const uint8_t *frame, size_t len);
+  // The state a command leads to; it also ends the uncertainty left by an earlier command
+  void set_state_(PlayState state);
 
-  bool is_playing_{false};
-  bool ack_set_is_playing_{false};
-  bool ack_reset_is_playing_{false};
-
-  CallbackManager<void()> on_finished_playback_callback_;
+#ifdef DYPLAYER_ON_FINISHED_PLAYBACK_COUNT
+  AutomationList<DYPLAYER_ON_FINISHED_PLAYBACK_COUNT> finished_playback_automations_;
+#endif
+  uint32_t query_time_{0};
+  LengthFrameReader<MAX_RESPONSE_LENGTH, Frame> reader_;
+  // Stopped until the first answer, also when the module kept playing over a restart of the ESP
+  PlayState state_{PLAY_STATE_STOPPED};
+  bool awaiting_response_ : 1 {false};
+  // The pending response was requested before a later command and may report the state before it
+  bool response_outdated_ : 1 {false};
+  // The last command stops playback or not, depending on what the module was doing; the next answer is taken as
+  // the result of that command, not as playback that ended by itself
+  bool state_uncertain_ : 1 {false};
 };
 
-#define DYPLAYER_SIMPLE_ACTION(ACTION_CLASS, ACTION_METHOD) \
-  template<typename... Ts> \
-  class ACTION_CLASS : /* NOLINT */ \
-                       public Action<Ts...>, \
-                       public Parented<DYPlayer> { \
-    void play(Ts... x) override { this->parent_->ACTION_METHOD(); } \
-  };
-
-DYPLAYER_SIMPLE_ACTION(NextAction, next)
-DYPLAYER_SIMPLE_ACTION(PreviousAction, previous)
-
-template<typename... Ts> class InterludeFileAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(uint16_t, file)
-
-  void play(Ts... x) override {
-    auto file = this->file_.value(x...);
-    this->parent_->interlude_file(file);
-  }
-};
-
-template<typename... Ts> class PlayFileAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(uint16_t, file)
-
-  void play(Ts... x) override {
-    auto file = this->file_.value(x...);
-    this->parent_->play_file(file);
-  }
-};
-
-template<typename... Ts> class SelectFileAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(uint16_t, file)
-
-  void play(Ts... x) override {
-    auto file = this->file_.value(x...);
-    this->parent_->select_file(file);
-  }
-};
-
-template<typename... Ts> class PlayFolderAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(uint16_t, folder)
-  TEMPLATABLE_VALUE(uint16_t, file)
-
-  void play(Ts... x) override {
-    auto folder = this->folder_.value(x...);
-    auto file = this->file_.value(x...);
-    this->parent_->play_folder(folder, file);
-  }
-};
-
-template<typename... Ts> class SetDeviceAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(Device, device)
-
-  void play(Ts... x) override {
-    auto device = this->device_.value(x...);
-    this->parent_->set_device(device);
-  }
-};
-
-template<typename... Ts> class SetVolumeAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(uint8_t, volume)
-
-  void play(Ts... x) override {
-    auto volume = this->volume_.value(x...);
-    this->parent_->set_volume(volume);
-  }
-};
-
-template<typename... Ts> class SetEqAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(EqPreset, eq)
-
-  void play(Ts... x) override {
-    auto eq = this->eq_.value(x...);
-    this->parent_->set_eq(eq);
-  }
-};
-
-template<typename... Ts> class SetModeAction : public Action<Ts...>, public Parented<DYPlayer> {
- public:
-  TEMPLATABLE_VALUE(PlayMode, mode)
-
-  void play(Ts... x) override {
-    auto mode = this->mode_.value(x...);
-    this->parent_->set_mode(mode);
-  }
-};
-
-DYPLAYER_SIMPLE_ACTION(PreviousFolderLastAction, previous_folder_last)
-DYPLAYER_SIMPLE_ACTION(PreviousFolderFirstAction, previous_folder_first)
-DYPLAYER_SIMPLE_ACTION(StartAction, start)
-DYPLAYER_SIMPLE_ACTION(PauseAction, pause)
-DYPLAYER_SIMPLE_ACTION(StopAction, stop)
-DYPLAYER_SIMPLE_ACTION(StopInterludeAction, stop_interlude)
-DYPLAYER_SIMPLE_ACTION(VolumeUpAction, volume_up)
-DYPLAYER_SIMPLE_ACTION(VolumeDownAction, volume_down)
-
-template<typename... Ts> class DYPlayerIsPlayingCondition : public Condition<Ts...>, public Parented<DYPlayer> {
- public:
-  bool check(Ts... x) override { return this->parent_->is_playing(); }
-};
-
-class DYPlayerFinishedPlaybackTrigger : public Trigger<> {
- public:
-  explicit DYPlayerFinishedPlaybackTrigger(DYPlayer *parent) {
-    parent->add_on_finished_playback_callback([this]() { this->trigger(); });
-  }
-};
-
-}  // namespace dyplayer
-}  // namespace esphome
+}  // namespace esphome::dyplayer

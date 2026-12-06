@@ -1,310 +1,270 @@
 #include "dyplayer.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/core/progmem.h"
 
-namespace esphome {
-namespace dyplayer {
+#include <algorithm>
+#include <cstring>
 
-static const char *const TAG = "dyplayer";
+namespace esphome::dyplayer {
+
+ESPHOME_LOG_TAG(TAG, "dyplayer");
+
+// Start byte, command and data length precede the data; the checksum follows it
+static constexpr size_t FRAME_HEADER_LENGTH = 3;
+static constexpr size_t FRAME_OVERHEAD = FRAME_HEADER_LENGTH + 1;
+static constexpr int32_t MAX_VOLUME = 30;
+// The module answers only after it has carried out the commands before the query, which takes up to half a second
+static constexpr uint32_t RESPONSE_TIMEOUT_MS = 750;
+
+static constexpr uint8_t CMD_QUERY_PLAY_STATE = 0x01;
+static constexpr uint8_t CMD_PLAY = 0x02;
+static constexpr uint8_t CMD_PAUSE = 0x03;
+static constexpr uint8_t CMD_STOP = 0x04;
+static constexpr uint8_t CMD_PREVIOUS = 0x05;
+static constexpr uint8_t CMD_NEXT = 0x06;
+static constexpr uint8_t CMD_PLAY_FILE = 0x07;
+static constexpr uint8_t CMD_PLAY_PATH = 0x08;
+static constexpr uint8_t CMD_SET_DEVICE = 0x0B;
+static constexpr uint8_t CMD_PREVIOUS_FOLDER_LAST = 0x0E;
+static constexpr uint8_t CMD_PREVIOUS_FOLDER_FIRST = 0x0F;
+static constexpr uint8_t CMD_STOP_INTERLUDE = 0x10;
+static constexpr uint8_t CMD_SET_VOLUME = 0x13;
+static constexpr uint8_t CMD_VOLUME_UP = 0x14;
+static constexpr uint8_t CMD_VOLUME_DOWN = 0x15;
+static constexpr uint8_t CMD_INTERLUDE_FILE = 0x16;
+static constexpr uint8_t CMD_INTERLUDE_PATH = 0x17;
+static constexpr uint8_t CMD_SET_MODE = 0x18;
+static constexpr uint8_t CMD_SET_REPEAT_COUNT = 0x19;
+static constexpr uint8_t CMD_SET_EQ = 0x1A;
+static constexpr uint8_t CMD_SELECT_FILE = 0x1F;
+
+PROGMEM_STRING_TABLE(PlayStateStrings, "stopped", "playing", "paused");
+
+void DYPlayer::dump_config() {
+  ESP_LOGCONFIG(TAG, "DY Player:");
+  LOG_UPDATE_INTERVAL(this);
+}
+
+void DYPlayer::setup() {
+  // An automation may have sent a query already; its answer is still to be read
+  if (!this->awaiting_response_)
+    this->disable_loop();
+}
+
+void DYPlayer::loop() {
+  this->read_available([this](uint8_t byte) {
+    this->reader_.feed(byte, [this](const uint8_t *frame, size_t len) { return this->handle_frame_(frame, len); });
+  });
+}
+
+void DYPlayer::update() {
+  const uint32_t now = millis();
+  if (this->awaiting_response_) {
+    if (now - this->query_time_ < RESPONSE_TIMEOUT_MS)
+      return;
+    this->status_set_warning(LOG_STR("No response to play state query"));
+  }
+  // Whatever is left of an earlier response is stale by now
+  this->discard_available();
+  this->reader_.reset();
+  this->awaiting_response_ = false;
+  this->send_command_(CMD_QUERY_PLAY_STATE);
+  this->awaiting_response_ = true;
+  this->query_time_ = now;
+  this->enable_loop();
+}
+
+void DYPlayer::start() {
+  ESP_LOGD(TAG, "Starting playback");
+  this->send_command_(CMD_PLAY);
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::pause() {
+  ESP_LOGD(TAG, "Pausing playback");
+  this->send_command_(CMD_PAUSE);
+  if (this->state_ == PLAY_STATE_PLAYING)
+    this->set_state_(PLAY_STATE_PAUSED);
+}
+
+void DYPlayer::stop() {
+  ESP_LOGD(TAG, "Stopping playback");
+  this->send_command_(CMD_STOP);
+  this->set_state_(PLAY_STATE_STOPPED);
+}
 
 void DYPlayer::next() {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Playing next track");
-  this->send_cmd_(0x06);
+  ESP_LOGD(TAG, "Playing next file");
+  this->send_command_(CMD_NEXT);
+  this->set_state_(PLAY_STATE_PLAYING);
 }
 
 void DYPlayer::previous() {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Playing previous track");
-  this->send_cmd_(0x05);
-}
-
-void DYPlayer::interlude_file(uint16_t file) {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Interlude file %d", file);
-  this->send_cmd_(0x16, file);
+  ESP_LOGD(TAG, "Playing previous file");
+  this->send_command_(CMD_PREVIOUS);
+  this->set_state_(PLAY_STATE_PLAYING);
 }
 
 void DYPlayer::play_file(uint16_t file) {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Playing file %d", file);
-  this->send_cmd_(0x07, file);
+  ESP_LOGD(TAG, "Playing file %u", file);
+  this->send_uint16_(CMD_PLAY_FILE, file);
+  this->set_state_(PLAY_STATE_PLAYING);
 }
 
 void DYPlayer::select_file(uint16_t file) {
-  ESP_LOGD(TAG, "Selecting file %d", file);
-  this->send_cmd_(0x1f, file);
+  ESP_LOGD(TAG, "Selecting file %u", file);
+  this->send_uint16_(CMD_SELECT_FILE, file);
+  // Not known whether this ends a running playback; if it does, that is not playback that ended by itself
+  this->state_uncertain_ = true;
+}
+
+void DYPlayer::play_path(Device device, const char *path) {
+  ESP_LOGD(TAG, "Playing %s on device %u", path, device);
+  this->send_path_(CMD_PLAY_PATH, device, path);
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::interlude_file(Device device, uint16_t file) {
+  ESP_LOGD(TAG, "Interlude with file %u on device %u", file, device);
+  uint8_t data[3]{device};
+  put_be16(data + 1, file);
+  this->send_command_(CMD_INTERLUDE_FILE, data, sizeof(data));
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::interlude_path(Device device, const char *path) {
+  ESP_LOGD(TAG, "Interlude with %s on device %u", path, device);
+  this->send_path_(CMD_INTERLUDE_PATH, device, path);
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::stop_interlude() {
+  ESP_LOGD(TAG, "Stopping interlude");
+  this->send_command_(CMD_STOP_INTERLUDE);
+  // Returns to what was interrupted, which may be silence; without an interlude it stops playback
+  this->state_uncertain_ = true;
+}
+
+void DYPlayer::previous_folder_first() {
+  ESP_LOGD(TAG, "Playing first file of previous folder");
+  this->send_command_(CMD_PREVIOUS_FOLDER_FIRST);
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::previous_folder_last() {
+  ESP_LOGD(TAG, "Playing last file of previous folder");
+  this->send_command_(CMD_PREVIOUS_FOLDER_LAST);
+  this->set_state_(PLAY_STATE_PLAYING);
+}
+
+void DYPlayer::set_device(Device device) {
+  ESP_LOGD(TAG, "Setting device to %u", device);
+  const uint8_t data = device;
+  this->send_command_(CMD_SET_DEVICE, &data, 1);
+  // Stops playback on a DY-SV5W. The manual also mentions playing the first file; the next answer shows that
+  this->set_state_(PLAY_STATE_STOPPED);
+}
+
+void DYPlayer::set_volume(int32_t volume) {
+  const uint8_t data = std::clamp<int32_t>(volume, 0, MAX_VOLUME);
+  ESP_LOGD(TAG, "Setting volume to %u", data);
+  this->send_command_(CMD_SET_VOLUME, &data, 1);
 }
 
 void DYPlayer::volume_up() {
   ESP_LOGD(TAG, "Increasing volume");
-  this->send_cmd_(0x14);
+  this->send_command_(CMD_VOLUME_UP);
 }
 
 void DYPlayer::volume_down() {
   ESP_LOGD(TAG, "Decreasing volume");
-  this->send_cmd_(0x15);
-}
-
-void DYPlayer::set_device(Device device) {
-  ESP_LOGD(TAG, "Setting device to %d", device);
-  this->send_cmd_(0x0b, (uint8_t) device);
-}
-
-void DYPlayer::set_volume(uint8_t volume) {
-  ESP_LOGD(TAG, "Setting volume to %d", volume);
-  this->send_cmd_(0x13, volume);
+  this->send_command_(CMD_VOLUME_DOWN);
 }
 
 void DYPlayer::set_eq(EqPreset preset) {
-  ESP_LOGD(TAG, "Setting EQ to %d", preset);
-  this->send_cmd_(0x1a, (uint8_t) preset);
+  ESP_LOGD(TAG, "Setting EQ to %u", preset);
+  const uint8_t data = preset;
+  this->send_command_(CMD_SET_EQ, &data, 1);
 }
 
 void DYPlayer::set_mode(PlayMode mode) {
-  ESP_LOGD(TAG, "Setting mode to %d", mode);
-  this->send_cmd_(0x18, (uint8_t) mode);
+  ESP_LOGD(TAG, "Setting mode to %u", mode);
+  const uint8_t data = mode;
+  this->send_command_(CMD_SET_MODE, &data, 1);
 }
 
-void DYPlayer::previous_folder_last() {
-  this->ack_reset_is_playing_ = true;
-  ESP_LOGD(TAG, "Playing last track in previous folder");
-  this->send_cmd_(0x0e);
+void DYPlayer::set_repeat_count(uint16_t count) {
+  ESP_LOGD(TAG, "Setting repeat count to %u", count);
+  this->send_uint16_(CMD_SET_REPEAT_COUNT, count);
 }
 
-void DYPlayer::previous_folder_first() {
-  this->ack_reset_is_playing_ = true;
-  ESP_LOGD(TAG, "Playing first track in previous folder");
-  this->send_cmd_(0x0f);
+void DYPlayer::send_command_(uint8_t command, const uint8_t *data, size_t len) {
+  // The longest command carries a device byte and a path
+  uint8_t frame[FRAME_OVERHEAD + 1 + MAX_PATH_LENGTH]{FRAME_START, command, static_cast<uint8_t>(len)};
+  if (len != 0)
+    memcpy(frame + FRAME_HEADER_LENGTH, data, len);
+  frame[FRAME_HEADER_LENGTH + len] = sum_bytes(frame, FRAME_HEADER_LENGTH + len);
+
+  ESP_LOGV(TAG, "Sending command 0x%02X with %u data bytes", command, static_cast<unsigned>(len));
+  this->write_array(frame, FRAME_OVERHEAD + len);
+  this->response_outdated_ = this->awaiting_response_;
 }
 
-void DYPlayer::start() {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Starting playback");
-  this->send_cmd_(0x02);
+void DYPlayer::send_uint16_(uint8_t command, uint16_t value) {
+  uint8_t data[2];
+  put_be16(data, value);
+  this->send_command_(command, data, sizeof(data));
 }
 
-void DYPlayer::pause() {
-  this->ack_reset_is_playing_ = true;
-  ESP_LOGD(TAG, "Pausing playback");
-  this->send_cmd_(0x03);
-}
-
-void DYPlayer::stop() {
-  this->ack_reset_is_playing_ = true;
-  ESP_LOGD(TAG, "Stopping playback");
-  this->send_cmd_(0x04);
-}
-
-void DYPlayer::stop_interlude() {
-  this->ack_set_is_playing_ = true;
-  ESP_LOGD(TAG, "Stop interlude");
-  this->send_cmd_(0x10);
-}
-
-void DYPlayer::play_folder(uint16_t folder, uint16_t file) {
-  ESP_LOGW(TAG, "NOT IMPLEMENTED: DF-Player leftover"); return; // TODO
-  ESP_LOGD(TAG, "Playing file %d in folder %d", file, folder);
-  if (folder < 100 && file < 256) {
-    this->ack_set_is_playing_ = true;
-    this->send_cmd_(0x0F, (uint8_t) folder, (uint8_t) file);
-  } else if (folder <= 15 && file <= 3000) {
-    this->ack_set_is_playing_ = true;
-    this->send_cmd_(0x14, (uint16_t) ((((uint16_t) folder) << 12) | file));
-  } else {
-    ESP_LOGE(TAG, "Cannot play folder %d file %d.", folder, file);
-  }
-}
-
-void DYPlayer::send_cmd_(uint8_t cmd, uint8_t *data, uint8_t len) {
-  uint8_t p = 3;
-  uint8_t buffer[10]{0xAA, cmd, len};
-  uint8_t checksum = 0;
-  if (len > 2) {
-    ESP_LOGW(TAG, "Unimplemented: Cmd with len>2 need bigger buf and testing");
+void DYPlayer::send_path_(uint8_t command, Device device, const char *path) {
+  const size_t len = strlen(path);
+  if (len > MAX_PATH_LENGTH) {
+    ESP_LOGW(TAG, "Path is too long");
     return;
   }
-  for (uint8_t i = 1; i <= len; i++)
-    buffer[p++] = data[i - 1];
-  for (uint8_t j = 0; j < p; j++)
-    checksum += buffer[j];
-  buffer[p++] = checksum;
-
-  this->sent_cmd_ = cmd;
-
-  ESP_LOGV(TAG, "Send Command %#02x total length %d", cmd, p);
-  this->write_array(buffer, p);
+  uint8_t data[1 + MAX_PATH_LENGTH];
+  data[0] = device;
+  memcpy(data + 1, path, len);
+  this->send_command_(command, data, 1 + len);
 }
 
-void DYPlayer::loop() {
-  // Read message
-  while (this->available()) {
-    uint8_t byte;
-    this->read_byte(&byte);
-
-    if (this->read_pos_ == DYPLAYER_READ_BUFFER_LENGTH)
-      this->read_pos_ = 0;
-
-    switch (this->read_pos_) {
-      case 0:  // Start mark
-        if (byte != 0xAA)
-          continue;
-        break;
-      case 2:  // Buffer length
-        if (byte > 2) {
-          ESP_LOGW(TAG, "Invalid Buffer length, got %#02x", byte);
-          this->read_pos_ = 0;
-          continue;
-        }
-        this->in_len_ = byte;
-        break;
-    }
-    if (this->read_pos_ == 3 + this->in_len_) {
-      uint8_t checksum = 0;
-      for (uint8_t j = 0; j < this->read_pos_; j++)
-        checksum += read_buffer_[j];
-      if (byte != checksum) {
-        ESP_LOGW(TAG, "Invalid checksum, got %#02x, expected %#02x", byte, checksum);
-        this->read_pos_ = 0;
-        continue;
-      }
-#ifdef ESPHOME_LOG_HAS_VERY_VERBOSE
-      char byte_sequence[100];
-      byte_sequence[0] = '\0';
-      for (size_t i = 0; i < this->read_pos_ + 1; ++i) {
-        snprintf(byte_sequence + strlen(byte_sequence), sizeof(byte_sequence) - strlen(byte_sequence), "%02X ",
-                 this->read_buffer_[i]);
-      }
-      ESP_LOGVV(TAG, "Received byte sequence: %s", byte_sequence);
-#endif
-      // Parse valid received command
-      uint8_t cmd = this->read_buffer_[1];
-      uint16_t argument = 0;
-      switch (this->in_len_) {
-        case 1:
-          argument = this->read_buffer_[3];
-          break;
-        case 2:
-          argument = (this->read_buffer_[3] << 8) | this->read_buffer_[4];
-          break;
-      }
-
-      ESP_LOGV(TAG, "Received message cmd: %#02x arg %#04x", cmd, argument);
-
-      switch (cmd) {
-        case 0x01:
-          ESP_LOGI(TAG, "Play status is %d", argument);
-          break;
-        case 0x09:
-          ESP_LOGI(TAG, "Current online drive is %d", argument);
-          break;
-        case 0x0A:
-          ESP_LOGI(TAG, "Current play drive is %d", argument);
-          break;
-        case 0x0C:
-          ESP_LOGI(TAG, "Number of songs is %d", argument);
-          break;
-        case 0x0D:
-          ESP_LOGI(TAG, "Current song is %d", argument);
-          break;
-        case 0x11:
-          ESP_LOGI(TAG, "Folder dir song is %d", argument);
-          break;
-        case 0x12:
-          ESP_LOGI(TAG, "Folder number of song is %d", argument);
-          break;
-/* DF-Player leftover TODO
-        case 0x3A:
-          if (argument == 1) {
-            ESP_LOGI(TAG, "USB loaded");
-          } else if (argument == 2) {
-            ESP_LOGI(TAG, "TF Card loaded");
-          }
-          break;
-        case 0x3B:
-          if (argument == 1) {
-            ESP_LOGI(TAG, "USB unloaded");
-          } else if (argument == 2) {
-            ESP_LOGI(TAG, "TF Card unloaded");
-          }
-          break;
-        case 0x3F:
-          if (argument == 1) {
-            ESP_LOGI(TAG, "USB available");
-          } else if (argument == 2) {
-            ESP_LOGI(TAG, "TF Card available");
-          } else if (argument == 3) {
-            ESP_LOGI(TAG, "USB, TF Card available");
-          }
-          break;
-        case 0x40:
-          ESP_LOGV(TAG, "Nack");
-          this->ack_set_is_playing_ = false;
-          this->ack_reset_is_playing_ = false;
-          switch (argument) {
-            case 0x01:
-              ESP_LOGE(TAG, "Module is busy or uninitialized");
-              break;
-            case 0x02:
-              ESP_LOGE(TAG, "Module is in sleep mode");
-              break;
-            case 0x03:
-              ESP_LOGE(TAG, "Serial receive error");
-              break;
-            case 0x04:
-              ESP_LOGE(TAG, "Checksum incorrect");
-              break;
-            case 0x05:
-              ESP_LOGE(TAG, "Specified track is out of current track scope");
-              this->is_playing_ = false;
-              break;
-            case 0x06:
-              ESP_LOGE(TAG, "Specified track is not found");
-              this->is_playing_ = false;
-              break;
-            case 0x07:
-              ESP_LOGE(TAG, "Insertion error (an inserting operation only can be done when a track is being played)");
-              break;
-            case 0x08:
-              ESP_LOGE(TAG, "SD card reading failed (SD card pulled out or damaged)");
-              break;
-            case 0x09:
-              ESP_LOGE(TAG, "Entered into sleep mode");
-              this->is_playing_ = false;
-              break;
-          }
-          break;
-        case 0x41:
-          ESP_LOGV(TAG, "Ack ok");
-          this->is_playing_ |= this->ack_set_is_playing_;
-          this->is_playing_ &= !this->ack_reset_is_playing_;
-          this->ack_set_is_playing_ = false;
-          this->ack_reset_is_playing_ = false;
-          break;
-        case 0x3C:
-          ESP_LOGV(TAG, "Playback finished (USB drive)");
-          this->is_playing_ = false;
-          this->on_finished_playback_callback_.call();
-        case 0x3D:
-          ESP_LOGV(TAG, "Playback finished (SD card)");
-          this->is_playing_ = false;
-          this->on_finished_playback_callback_.call();
-          break;
-*/
-        default:
-          ESP_LOGE(TAG, "Received unknown cmd %#02x arg %#04x", cmd, argument);
-      }
-      this->sent_cmd_ = 0;
-      this->read_pos_ = 0;
-      continue;
-    }
-    this->read_buffer_[this->read_pos_] = byte;
-    this->read_pos_++;
+bool DYPlayer::handle_frame_(const uint8_t *frame, size_t len) {
+  if (sum_bytes(frame, len - 1) != frame[len - 1]) {
+    ESP_LOGW(TAG, "Invalid response checksum");
+    return false;
   }
-}
-void DYPlayer::dump_config() {
-  ESP_LOGCONFIG(TAG, "DYPlayer:");
-  this->check_uart_settings(9600);
+  const uint8_t command = frame[1];
+  if (command != CMD_QUERY_PLAY_STATE || len != FRAME_OVERHEAD + 1 || frame[FRAME_HEADER_LENGTH] > PLAY_STATE_PAUSED) {
+    ESP_LOGW(TAG, "Unexpected response to command 0x%02X", command);
+    return true;
+  }
+  this->awaiting_response_ = false;
+  this->status_clear_warning();
+  this->disable_loop();
+  if (this->response_outdated_) {
+    this->response_outdated_ = false;
+    return true;
+  }
+
+  const auto state = static_cast<PlayState>(frame[FRAME_HEADER_LENGTH]);
+  [[maybe_unused]] const bool finished =
+      !this->state_uncertain_ && this->state_ == PLAY_STATE_PLAYING && state == PLAY_STATE_STOPPED;
+  this->state_uncertain_ = false;
+  if (state == this->state_)
+    return true;
+  this->state_ = state;
+  ESP_LOGD(TAG, "Play state: %s", LOG_STR_ARG(PlayStateStrings::get_log_str(state)));
+#ifdef DYPLAYER_ON_FINISHED_PLAYBACK_COUNT
+  if (finished)
+    this->finished_playback_automations_.trigger();
+#endif
+  return true;
 }
 
-}  // namespace dyplayer
-}  // namespace esphome
+void DYPlayer::set_state_(PlayState state) {
+  this->state_ = state;
+  this->state_uncertain_ = false;
+}
+
+}  // namespace esphome::dyplayer
